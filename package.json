@@ -1,0 +1,14 @@
+{
+  "name": "stripe-sold-items-export",
+  "version": "1.0.0",
+  "description": "Export sold items from Stripe as CSV or JSON",
+  "main": "export-sold-items.js",
+  "type": "commonjs",
+  "scripts": {
+    "export": "node export-sold-items.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.6.1",
+    "stripe": "^18.4.0"
+  }
+}
