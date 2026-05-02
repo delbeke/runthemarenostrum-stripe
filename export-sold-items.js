@@ -6,13 +6,22 @@ const Stripe = require("stripe");
 require("dotenv").config();
 
 function parseArgs(argv) {
-  const args = {};
+  const args = { _: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (!token.startsWith("--")) {
+      args._.push(token);
       continue;
     }
-    const key = token.slice(2);
+    const [rawKey, inlineValue] = token.slice(2).split("=", 2);
+    const key = rawKey;
+    if (!key) {
+      continue;
+    }
+    if (inlineValue !== undefined) {
+      args[key] = inlineValue;
+      continue;
+    }
     const next = argv[i + 1];
     if (!next || next.startsWith("--")) {
       args[key] = true;
@@ -27,18 +36,22 @@ function parseArgs(argv) {
 function printUsage() {
   const usage = `
 Usage:
-  node export-sold-items.js --stop YYYY-MM-DD [--start YYYY-MM-DD] [--format csv|json] [--out output-file] [--api-key sk_...]
+  node export-sold-items.js [--to YYYY-MM-DD] [--from YYYY-MM-DD] [--format csv|json] [--out output-file] [--api-key sk_...] [--no-ids]
 
 Rules:
-  --stop     Required. Must be a date in the past.
-  --start    Optional. If omitted, export starts from Stripe account history start.
+  --to       Optional. Newer cutoff date. Defaults to now. Aliases: --stop, --until
+  --from     Optional. Older boundary date. Alias: --start
+  --since    Optional alias for --from.
   --format   Optional. csv or json. Default: json
-  --out      Optional. Output path. Defaults to sold-items-<stop>.<format>
+  --out      Optional. Output path. Defaults to sold-items-<to>.<format>
   --api-key  Optional if STRIPE_SECRET_KEY env variable is set.
+  --no-ids   Optional. Omit ID fields from output. Alias: --omit-ids
 
 Examples:
-  node export-sold-items.js --start 2026-01-01 --stop 2026-04-30 --format csv --out sold-items.csv
-  node export-sold-items.js --stop 2026-04-30 --format json
+  node export-sold-items.js --from 2026-01-01 --to 2026-04-30 --format csv --out sold-items.csv
+  node export-sold-items.js --from 2026-01-01 --format json
+  node export-sold-items.js --to 2026-04-30 --format json
+  node export-sold-items.js --since 2026-04-01 --format csv --no-ids
 `;
 
   process.stdout.write(usage);
@@ -52,12 +65,47 @@ function parseDate(value, label) {
   return date;
 }
 
+function looksLikeDateInput(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function looksLikeFormatInput(value) {
+  return typeof value === "string" && ["csv", "json"].includes(value.toLowerCase());
+}
+
+function looksLikeStripeApiKey(value) {
+  return typeof value === "string" && value.startsWith("sk_");
+}
+
+function isTruthy(value) {
+  return value === true || value === "true" || value === "1";
+}
+
+function isFalsy(value) {
+  return value === false || value === "false" || value === "0";
+}
+
 function toUnixSeconds(date) {
   return Math.floor(date.getTime() / 1000);
 }
 
 function toIso(unixSeconds) {
   return new Date(unixSeconds * 1000).toISOString();
+}
+
+function formatElapsed(ms) {
+  const totalSeconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const paddedSeconds = String(seconds).padStart(2, "0");
+  return `${minutes}:${paddedSeconds}`;
+}
+
+function createLogger(startedAt) {
+  return (message) => {
+    const elapsed = formatElapsed(Date.now() - startedAt);
+    process.stdout.write(`[+${elapsed}] ${message}\n`);
+  };
 }
 
 function toAmount(minorUnits, currency) {
@@ -82,9 +130,30 @@ function getDefaultOutputFile(stopDate, format) {
   return path.resolve(process.cwd(), `sold-items-${datePart}.${format}`);
 }
 
+function hasAnyAddressField(address) {
+  if (!address || typeof address !== "object") {
+    return false;
+  }
+
+  return ["line1", "line2", "city", "state", "postal_code", "country"].some((key) => {
+    const value = address[key];
+    return value != null && String(value).trim() !== "";
+  });
+}
+
+function pickBestAddress(...addresses) {
+  for (const address of addresses) {
+    if (hasAnyAddressField(address)) {
+      return address;
+    }
+  }
+  return {};
+}
+
 async function fetchAllLineItems(stripe, sessionId) {
   const items = [];
   let startingAfter;
+  let pageCount = 0;
 
   while (true) {
     const page = await stripe.checkout.sessions.listLineItems(sessionId, {
@@ -92,6 +161,7 @@ async function fetchAllLineItems(stripe, sessionId) {
       starting_after: startingAfter,
       expand: ["data.price.product"],
     });
+    pageCount += 1;
 
     items.push(...page.data);
     if (!page.has_more) {
@@ -103,16 +173,24 @@ async function fetchAllLineItems(stripe, sessionId) {
     }
   }
 
-  return items;
+  return { items, pageCount };
 }
 
 function normalizeSession(session, lineItems) {
-  const shippingAddress = session.shipping_details?.address || {};
-  const shippingName = session.shipping_details?.name || "";
-  const shippingPhone = session.shipping_details?.phone || "";
-  const buyerName = session.customer_details?.name || shippingName || "";
+  const customer = typeof session.customer === "object" ? session.customer : null;
+  const customerShipping = customer?.shipping || {};
+
+  const shippingAddress = pickBestAddress(
+    session.shipping_details?.address,
+    customerShipping.address,
+    session.customer_details?.address
+  );
+  const shippingName = session.shipping_details?.name || customerShipping.name || session.customer_details?.name || "";
+  const shippingPhone =
+    session.shipping_details?.phone || customerShipping.phone || customer?.phone || session.customer_details?.phone || "";
+  const buyerName = session.customer_details?.name || customer?.name || shippingName || "";
   const buyerEmail = session.customer_details?.email || "";
-  const buyerPhone = session.customer_details?.phone || shippingPhone || "";
+  const buyerPhone = session.customer_details?.phone || customer?.phone || shippingPhone || "";
 
   const items = lineItems.map((lineItem) => {
     const price = lineItem.price || {};
@@ -165,11 +243,29 @@ function normalizeSession(session, lineItems) {
   };
 }
 
-function toCsvRows(records) {
-  const header = [
-    "session_id",
-    "payment_intent_id",
-    "customer_id",
+function removeIds(records) {
+  return records.map((record) => ({
+    ...record,
+    sessionId: undefined,
+    paymentIntentId: undefined,
+    customerId: undefined,
+    items: (record.items || []).map((item) => ({
+      ...item,
+      lineItemId: undefined,
+      priceId: undefined,
+      productId: undefined,
+    })),
+  }));
+}
+
+function toCsvRows(records, includeIds = true) {
+  const maxItems = records.reduce((max, record) => {
+    const count = Array.isArray(record.items) ? record.items.length : 0;
+    return Math.max(max, count);
+  }, 0);
+
+  const baseHeader = [
+    ...(includeIds ? ["session_id", "payment_intent_id", "customer_id"] : []),
     "purchased_at",
     "buyer_name",
     "buyer_email",
@@ -185,63 +281,74 @@ function toCsvRows(records) {
     "session_currency",
     "session_amount_subtotal",
     "session_amount_total",
-    "line_item_id",
-    "item_description",
-    "item_quantity",
-    "item_currency",
-    "item_unit_amount",
-    "item_subtotal",
-    "item_total",
-    "price_id",
-    "product_id",
-    "product_name",
   ];
 
+  const perItemHeader = [];
+  for (let i = 1; i <= maxItems; i += 1) {
+    perItemHeader.push(
+      ...(includeIds ? [`item${i}_line_item_id`] : []),
+      `item${i}_description`,
+      `item${i}_quantity`,
+      `item${i}_currency`,
+      `item${i}_unit_amount`,
+      `item${i}_subtotal`,
+      `item${i}_total`,
+      ...(includeIds ? [`item${i}_price_id`, `item${i}_product_id`] : []),
+      `item${i}_product_name`
+    );
+  }
+
+  const header = [...baseHeader, ...perItemHeader];
   const lines = [header.map(csvEscape).join(",")];
 
   for (const record of records) {
-    const items = record.items.length > 0 ? record.items : [{}];
-    for (const item of items) {
-      const row = [
-        record.sessionId,
-        record.paymentIntentId,
-        record.customerId,
-        record.purchasedAt,
-        record.customerDetails?.name || "",
-        record.customerDetails?.email || "",
-        record.customerDetails?.phone || "",
-        record.shipping?.name || "",
-        record.shipping?.phone || "",
-        record.shipping?.address?.line1 || "",
-        record.shipping?.address?.line2 || "",
-        record.shipping?.address?.city || "",
-        record.shipping?.address?.state || "",
-        record.shipping?.address?.postalCode || "",
-        record.shipping?.address?.country || "",
-        record.currency,
-        toAmount(record.amountSubtotal, record.currency),
-        toAmount(record.amountTotal, record.currency),
-        item.lineItemId || "",
+    const row = [
+      ...(includeIds ? [record.sessionId, record.paymentIntentId, record.customerId] : []),
+      record.purchasedAt,
+      record.customerDetails?.name || "",
+      record.customerDetails?.email || "",
+      record.customerDetails?.phone || "",
+      record.shipping?.name || "",
+      record.shipping?.phone || "",
+      record.shipping?.address?.line1 || "",
+      record.shipping?.address?.line2 || "",
+      record.shipping?.address?.city || "",
+      record.shipping?.address?.state || "",
+      record.shipping?.address?.postalCode || "",
+      record.shipping?.address?.country || "",
+      record.currency,
+      toAmount(record.amountSubtotal, record.currency),
+      toAmount(record.amountTotal, record.currency),
+    ];
+
+    for (let i = 0; i < maxItems; i += 1) {
+      const item = record.items?.[i] || {};
+      row.push(
+        ...(includeIds ? [item.lineItemId || ""] : []),
         item.description || "",
         item.quantity ?? "",
         (item.currency || "").toUpperCase(),
         toAmount(item.unitAmount, item.currency),
         toAmount(item.amountSubtotal, item.currency),
         toAmount(item.amountTotal, item.currency),
-        item.priceId || "",
-        item.productId || "",
-        item.productName || "",
-      ];
-      lines.push(row.map(csvEscape).join(","));
+        ...(includeIds ? [item.priceId || "", item.productId || ""] : []),
+        item.productName || ""
+      );
     }
+
+    lines.push(row.map(csvEscape).join(","));
   }
 
   return lines.join("\n") + "\n";
 }
 
-async function fetchPaidSessions(stripe, startUnix, stopUnix) {
+async function fetchPaidSessions(stripe, startUnix, stopUnix, onProgress = () => {}) {
   const records = [];
   let startingAfter;
+  let pageCount = 0;
+  let scannedSessions = 0;
+  let paidSessionsProcessed = 0;
+  let totalLineItems = 0;
 
   while (true) {
     const page = await stripe.checkout.sessions.list({
@@ -253,11 +360,42 @@ async function fetchPaidSessions(stripe, startUnix, stopUnix) {
       },
       expand: ["data.customer"],
     });
+    pageCount += 1;
+    scannedSessions += page.data.length;
 
     const paidSessions = page.data.filter((session) => session.payment_status === "paid");
+    onProgress({
+      type: "page",
+      pageCount,
+      scannedSessions,
+      fetchedThisPage: page.data.length,
+      paidThisPage: paidSessions.length,
+      paidSessionsProcessed,
+      totalLineItems,
+    });
+
     for (const session of paidSessions) {
-      const lineItems = await fetchAllLineItems(stripe, session.id);
+      const { items: lineItems, pageCount: lineItemPageCount } = await fetchAllLineItems(stripe, session.id);
+      if (lineItemPageCount > 1) {
+        onProgress({
+          type: "line-items-multipage",
+          sessionId: session.id,
+          lineItemPageCount,
+          lineItemCount: lineItems.length,
+        });
+      }
+
       records.push(normalizeSession(session, lineItems));
+      paidSessionsProcessed += 1;
+      totalLineItems += lineItems.length;
+
+      if (paidSessionsProcessed === 1 || paidSessionsProcessed % 10 === 0) {
+        onProgress({
+          type: "paid-sessions-processed",
+          paidSessionsProcessed,
+          totalLineItems,
+        });
+      }
     }
 
     if (!page.has_more) {
@@ -270,10 +408,20 @@ async function fetchPaidSessions(stripe, startUnix, stopUnix) {
     }
   }
 
-  return records;
+  return {
+    records,
+    stats: {
+      pageCount,
+      scannedSessions,
+      paidSessionsProcessed,
+      totalLineItems,
+    },
+  };
 }
 
 async function main() {
+  const startedAt = Date.now();
+  const log = createLogger(startedAt);
   const args = parseArgs(process.argv.slice(2));
 
   if (args.help || args.h) {
@@ -281,28 +429,61 @@ async function main() {
     return;
   }
 
-  const stopInput = args.stop;
-  if (!stopInput || typeof stopInput !== "string") {
-    throw new Error("Missing required --stop date (YYYY-MM-DD)");
+  // Preferred range naming: from (older) -> to (newer cutoff).
+  // Backward-compatible aliases: start/stop and since/until.
+  // npm on some versions/shells can strip unknown flags and leave only positional values.
+  const positionalPool = [...args._];
+  const takeFirstPositional = (predicate) => {
+    const index = positionalPool.findIndex(predicate);
+    if (index === -1) {
+      return null;
+    }
+    const [value] = positionalPool.splice(index, 1);
+    return value;
+  };
+
+  const explicitToInput = args.to || args.until || args.stop;
+  const explicitFromInput = args.from || args.since || args.start;
+  let toInput = explicitToInput;
+  let fromInput = explicitFromInput;
+
+  if (!fromInput && !toInput) {
+    const firstDate = takeFirstPositional(looksLikeDateInput);
+    const secondDate = takeFirstPositional(looksLikeDateInput);
+    if (firstDate && secondDate) {
+      fromInput = firstDate;
+      toInput = secondDate;
+    } else if (firstDate) {
+      // Interpret a lone positional date as "since".
+      fromInput = firstDate;
+    }
+  } else if (!fromInput) {
+    fromInput = takeFirstPositional(looksLikeDateInput);
+  } else if (!toInput) {
+    toInput = takeFirstPositional(looksLikeDateInput);
   }
 
-  const stopDate = parseDate(stopInput, "--stop");
+  const stopDate = toInput ? parseDate(toInput, "--to/--stop/--until") : new Date();
   const now = new Date();
-  if (stopDate >= now) {
-    throw new Error("--stop must be in the past");
+  if (stopDate > now) {
+    throw new Error("--to (aliases: --stop, --until) cannot be in the future");
   }
 
-  const startDate = args.start ? parseDate(args.start, "--start") : null;
+  const startDate = fromInput ? parseDate(fromInput, "--from/--start/--since") : null;
   if (startDate && startDate > stopDate) {
-    throw new Error("--start must be before or equal to --stop");
+    throw new Error(
+      `Date range is reversed: --from must be older and --to newer.\n` +
+        `Try: --from ${stopDate.toISOString().slice(0, 10)} --to ${startDate.toISOString().slice(0, 10)}`
+    );
   }
 
-  const format = (args.format || "json").toLowerCase();
+  const formatInput = args.format || takeFirstPositional(looksLikeFormatInput) || "json";
+  const format = formatInput.toLowerCase();
   if (!["csv", "json"].includes(format)) {
     throw new Error("--format must be either csv or json");
   }
 
-  const apiKey = args["api-key"] || process.env.STRIPE_SECRET_KEY;
+  const apiKey = args["api-key"] || takeFirstPositional(looksLikeStripeApiKey) || process.env.STRIPE_SECRET_KEY;
   if (!apiKey || typeof apiKey !== "string") {
     throw new Error("Missing Stripe API key. Set STRIPE_SECRET_KEY or pass --api-key");
   }
@@ -313,21 +494,59 @@ async function main() {
 
   const startUnix = startDate ? toUnixSeconds(startDate) : null;
   const stopUnix = toUnixSeconds(stopDate);
-  const outputPath = args.out ? path.resolve(process.cwd(), args.out) : getDefaultOutputFile(stopDate, format);
+  const outputInput = args.out || takeFirstPositional(() => true);
+  const outputPath = outputInput ? path.resolve(process.cwd(), outputInput) : getDefaultOutputFile(stopDate, format);
+  const omitIds =
+    args["no-ids"] ||
+    args["omit-ids"] ||
+    takeFirstPositional((value) => ["no-ids", "omit-ids", "noids"].includes(String(value).toLowerCase())) ||
+    isTruthy(process.env.npm_config_no_ids) ||
+    isTruthy(process.env.npm_config_omit_ids) ||
+    isFalsy(process.env.npm_config_ids);
+  const includeIds = !omitIds;
 
-  process.stdout.write(
-    `Fetching paid sessions from ${startDate ? startDate.toISOString() : "account start"} to ${stopDate.toISOString()}...\n`
+  log(
+    `Fetching paid sessions from ${startDate ? startDate.toISOString() : "account start (oldest)"} ` +
+      `to ${stopDate.toISOString()} (newer cutoff)...`
   );
 
-  const records = await fetchPaidSessions(stripe, startUnix, stopUnix);
+  const { records, stats } = await fetchPaidSessions(stripe, startUnix, stopUnix, (progress) => {
+    if (progress.type === "page") {
+      log(
+        `Page ${progress.pageCount}: fetched ${progress.fetchedThisPage} sessions (${progress.paidThisPage} paid). ` +
+          `Scanned ${progress.scannedSessions} total so far.`
+      );
+      return;
+    }
 
+    if (progress.type === "paid-sessions-processed") {
+      log(
+        `Processed ${progress.paidSessionsProcessed} paid sessions so far ` +
+          `(${progress.totalLineItems} line items total).`
+      );
+      return;
+    }
+
+    if (progress.type === "line-items-multipage") {
+      log(
+        `Session ${progress.sessionId} has ${progress.lineItemCount} line items across ` +
+          `${progress.lineItemPageCount} pages.`
+      );
+    }
+  });
+
+  log(`Writing ${format.toUpperCase()} output to ${outputPath}...`);
   if (format === "json") {
-    fs.writeFileSync(outputPath, JSON.stringify(records, null, 2), "utf8");
+    const recordsToWrite = includeIds ? records : removeIds(records);
+    fs.writeFileSync(outputPath, JSON.stringify(recordsToWrite, null, 2), "utf8");
   } else {
-    fs.writeFileSync(outputPath, toCsvRows(records), "utf8");
+    fs.writeFileSync(outputPath, toCsvRows(records, includeIds), "utf8");
   }
 
-  process.stdout.write(`Done. Exported ${records.length} paid sessions to ${outputPath}\n`);
+  log(
+    `Done. Exported ${records.length} paid sessions (${stats.totalLineItems} line items) ` +
+      `from ${stats.pageCount} pages in ${formatElapsed(Date.now() - startedAt)}.`
+  );
 }
 
 main().catch((error) => {

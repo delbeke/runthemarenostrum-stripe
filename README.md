@@ -28,31 +28,47 @@ You can also provide the key at runtime with `--api-key`.
 Run with npm:
 
 ```bash
-npm run export -- --stop YYYY-MM-DD [--start YYYY-MM-DD] [--format csv|json] [--out output-file] [--api-key sk_...]
+npm run export -- [--to YYYY-MM-DD] [--from YYYY-MM-DD] [--format csv|json] [--out output-file] [--api-key sk_...] [--no-ids]
+```
+
+If your npm/shell strips unknown `--flag` arguments, use:
+
+```bash
+npm run export -- -- [--to YYYY-MM-DD] [--from YYYY-MM-DD] [--format csv|json] [--out output-file] [--api-key sk_...] [--no-ids]
 ```
 
 Or directly:
 
 ```bash
-node export-sold-items.js --stop YYYY-MM-DD [--start YYYY-MM-DD] [--format csv|json] [--out output-file] [--api-key sk_...]
+node export-sold-items.js [--to YYYY-MM-DD] [--from YYYY-MM-DD] [--format csv|json] [--out output-file] [--api-key sk_...] [--no-ids]
 ```
 
 ### Arguments
 
-- `--stop` (required): End date (must be in the past).
-- `--start` (optional): Start date. If omitted, export starts at the beginning of account history.
+- `--to` (optional): Newer cutoff date. Defaults to now. Aliases: `--stop`, `--until`.
+- `--from` (optional): Older boundary date. If omitted, export starts at the beginning of account history. Aliases: `--start`, `--since`.
 - `--format` (optional): `json` (default) or `csv`.
-- `--out` (optional): Output file path. Defaults to `sold-items-<stop-date>.<format>`.
+- `--out` (optional): Output file path. Defaults to `sold-items-<to-date>.<format>`.
 - `--api-key` (optional): Stripe secret key. Overrides `STRIPE_SECRET_KEY`.
+- `--no-ids` (optional): Omit ID fields from output. Alias: `--omit-ids`.
 
 ### Examples
 
 ```bash
 # JSON export up to a stop date
-npm run export -- --stop 2026-04-30 --format json
+npm run export -- --to 2026-04-30 --format json
+
+# Alternative for npm/shell setups that strip unknown flags
+npm run export -- -- --to 2026-04-30 --format json
 
 # CSV export for a date window
-npm run export -- --start 2026-01-01 --stop 2026-04-30 --format csv --out sold-items.csv
+npm run export -- --from 2026-01-01 --to 2026-04-30 --format csv --out sold-items.csv
+
+# JSON export from a date until now
+npm run export -- --from 2026-04-01 --format json
+
+# CSV export without IDs (session/payment/customer/line-item/price/product IDs removed)
+npm run export -- --from 2026-04-01 --format csv --no-ids
 ```
 
 ## Output
@@ -65,5 +81,5 @@ npm run export -- --start 2026-01-01 --stop 2026-04-30 --format csv --out sold-i
 ## Notes
 
 - The script uses Stripe API version `2026-01-28.clover`.
-- `--stop` must be earlier than the current date.
-- If both `--start` and `--stop` are provided, `--start` must be before or equal to `--stop`.
+- `--to` defaults to the current date/time when omitted.
+- If both `--from` and `--to` are provided, `--from` must be older or equal to `--to`.
